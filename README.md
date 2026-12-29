@@ -89,6 +89,39 @@ Pick either option (both work on Linux/gLinux and macOS as long as `~/.local/bin
 
   `python/clmcplot.py` resolves the repository's `.venv/bin/python` automatically, so invoking the symlinked `clmcplot` command from any data directory uses the repo's environment while keeping your current working directory.
 
+### System-wide Linux installation (all users)
+
+To expose `clmcplot` to every user on a Linux machine, install both the environment and its Python runtime in a world-readable shared directory (such as `/opt/clmcplot`) rather than under a single user's `$HOME` or `/root`:
+
+- **With `uv` (recommended when the system Python is not 3.11):**
+
+  Ensure X11/printing helpers from step 1 (`x11-xserver-utils x11-utils xdg-utils cups-client`) are installed, then clone and sync into `/opt/clmcplot` while keeping `uv`'s managed Python 3.11 inside `/opt` (not `/root/.local/share/uv`):
+
+  ```bash
+  sudo git clone https://github.com/sschaal2/clmcplot.git /opt/clmcplot
+  sudo env \
+    UV_PYTHON_INSTALL_DIR=/opt/clmcplot/.uv-python \
+    UV_CACHE_DIR=/tmp/uv-cache \
+    uv sync --directory /opt/clmcplot --no-dev --no-editable --compile-bytecode
+  sudo chmod -R a+rX /opt/clmcplot
+  sudo ln -sf /opt/clmcplot/.venv/bin/clmcplot /usr/local/bin/clmcplot
+  ```
+
+  *(Alternatively, for a binary-only install without keeping `/opt/clmcplot`: `sudo env UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_COMPILE_BYTECODE=1 uv tool install git+https://github.com/sschaal2/clmcplot.git && sudo chmod -R a+rX /opt/uv`.)*
+
+- **Without `uv` (using system `python3.11`):**
+
+  ```bash
+  sudo apt-get install -y python3.11 python3.11-tk python3.11-venv
+  sudo git clone https://github.com/sschaal2/clmcplot.git /opt/clmcplot
+  sudo python3.11 -m venv /opt/clmcplot/.venv
+  sudo /opt/clmcplot/.venv/bin/pip install --no-cache-dir /opt/clmcplot
+  sudo chmod -R a+rX /opt/clmcplot
+  sudo ln -sf /opt/clmcplot/.venv/bin/clmcplot /usr/local/bin/clmcplot
+  ```
+
+Regular users can then run `clmcplot` from any directory without write access to `/opt/clmcplot` (all `.last_data`, `.clmcplot.json`, and `.clmcplot_current_point` files stay in the caller's working directory or `--dir`).
+
 ---
 
 ## Running `clmcplot` (Python)
