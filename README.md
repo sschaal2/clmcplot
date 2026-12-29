@@ -84,10 +84,10 @@ Pick either option (both work on Linux/gLinux and macOS as long as `~/.local/bin
 
   ```bash
   mkdir -p ~/.local/bin
-  ln -sf /path/to/clmcplot/clmcplot.py ~/.local/bin/clmcplot
+  ln -sf /path/to/clmcplot/python/clmcplot.py ~/.local/bin/clmcplot
   ```
 
-  `clmcplot.py` resolves its sibling `.venv/bin/python` automatically, so invoking the symlinked `clmcplot` command from any data directory uses the repo's environment while keeping your current working directory.
+  `python/clmcplot.py` resolves the repository's `.venv/bin/python` automatically, so invoking the symlinked `clmcplot` command from any data directory uses the repo's environment while keeping your current working directory.
 
 ---
 
@@ -115,7 +115,7 @@ clmcplot --subplots 4 d00005
 Or without adding `clmcplot` to your `PATH`:
 
 ```bash
-/path/to/clmcplot/clmcplot.py d00005
+/path/to/clmcplot/python/clmcplot.py d00005
 # or
 uv run --directory /path/to/clmcplot clmcplot --dir "$(pwd)" d00005
 ```
@@ -130,10 +130,10 @@ uv run --directory /path/to/clmcplot clmcplot --dir "$(pwd)" d00005
 
 ## Running in MATLAB (Legacy)
 
-Add the cloned repository to your MATLAB path (or add this line to `startup.m`):
+Add the `matlab/` subdirectory of the cloned repository to your MATLAB path (or add this line to `startup.m`):
 
 ```matlab
-addpath('/path/to/clmcplot');
+addpath('/path/to/clmcplot/matlab');
 ```
 
 Launch the GUI from a directory containing your trajectory logs:
@@ -166,8 +166,8 @@ clmcplot_gen(D, vars, freq, 'd00006');
 
 ## Python File Utilities & Tests
 
-- [`clmcplot_io.py`](clmcplot_io.py): Binary/BDIPLOT reader & writer, `.last_data` resolver, atomic `.clmcplot_current_point`, and view persistence.
-- [`clmcplot_utils.py`](clmcplot_utils.py): Legacy lightweight read/write helpers (`save_to_clmcplot_format`, `read_from_clmcplot_format`).
+- [`python/clmcplot_io.py`](python/clmcplot_io.py): Binary/BDIPLOT reader & writer, `.last_data` resolver, atomic `.clmcplot_current_point`, and view persistence.
+- [`python/clmcplot_utils.py`](python/clmcplot_utils.py): Legacy lightweight read/write helpers (`save_to_clmcplot_format`, `read_from_clmcplot_format`).
 
 Run the test suite with:
 
@@ -175,11 +175,11 @@ Run the test suite with:
 uv sync --all-groups
 uv run pytest
 # Include the legacy clmcplot_utils round-trip test as well:
-uv run pytest clmcplot_utils_test.py tests
+uv run pytest python/clmcplot_utils_test.py python/tests
 ```
 
 On headless Linux servers (without an active `DISPLAY`), wrap GUI tests with `xvfb-run -a`:
 
 ```bash
-xvfb-run -a uv run pytest clmcplot_utils_test.py tests
+xvfb-run -a uv run pytest python/clmcplot_utils_test.py python/tests
 ```

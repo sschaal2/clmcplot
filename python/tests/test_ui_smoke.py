@@ -25,6 +25,7 @@ from clmcplot_ui import (
     TRACE_LINE_WIDTH,
     WM_BORDER_GAP,
     WM_TITLEBAR_ALLOWANCE,
+    AntialiasedListbox,
     ClmcplotApp,
     _intersect_rects,
     _make_grid_button,
@@ -32,6 +33,7 @@ from clmcplot_ui import (
     _parse_net_workarea,
     _parse_xrandr_monitors,
     _pick_target_monitor,
+    _resolve_condensed_ttf_font,
     compute_finite_ylim,
     compute_window_geometries,
     detect_usable_workarea,
@@ -645,3 +647,118 @@ def test_ui_temp_files_cleaned_on_quit(tmp_path: Path) -> None:
     app._temp_files.append(tmp_pdf)
     app.quit()
     assert not tmp_pdf.exists()
+
+
+def test_resolve_condensed_ttf_font_and_pil_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    resolved = _resolve_condensed_ttf_font(size_px=13)
+    assert resolved is not None
+    ttf_path, face_idx, family, size_px = resolved
+    assert Path(ttf_path).is_file()
+    assert isinstance(face_idx, int) and face_idx >= 0
+    assert family
+    assert size_px >= 11
+
+    monkeypatch.setattr(clmcplot_ui, "_HAS_PIL", False)
+    assert _resolve_condensed_ttf_font(size_px=13) is None
+
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return
+    try:
+        fallback_app = ClmcplotApp(base_dir=tmp_path)
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    try:
+        assert type(fallback_app.var_listbox) is tk.Listbox
+        assert type(fallback_app.view_listbox) is tk.Listbox
+        fallback_app.load_dataset(_make_sample_dataset(tmp_path))
+        assert fallback_app.var_listbox.size() == 5
+    finally:
+        fallback_app.quit()
+
+
+def test_antialiased_listbox_two_column_center_scroll_and_filter_stability(
+    ui_app: ClmcplotApp,
+) -> None:
+    resolved = _resolve_condensed_ttf_font(size_px=13)
+    assert resolved is not None
+    ttf_path, face_idx, _family, size_px = resolved
+
+    assert isinstance(ui_app.var_listbox, AntialiasedListbox)
+    assert isinstance(ui_app.view_listbox, AntialiasedListbox)
+
+    # Filter narrowing must not cause '=' column to jump horizontally.
+    ui_app.var_listbox.update()
+    unfiltered_eq_x = ui_app.var_listbox._eq_x
+    ui_app.filter_var.set("R_SFE")
+    ui_app._on_filter_changed()
+    ui_app.var_listbox.update()
+    assert ui_app.var_listbox.size() == 1
+    assert ui_app.var_listbox._eq_x == unfiltered_eq_x
+    ui_app.filter_var.set("")
+    ui_app._on_filter_changed()
+
+    # Dedicated unit checks on two-column '=' parsing, plain centering & scrolling
+    win = tk.Toplevel(ui_app.cmd_win)
+    win.geometry("300x300")
+    try:
+        kv_lb = AntialiasedListbox(
+            win,
+            ttf_path=ttf_path,
+            ttf_index=face_idx,
+            ttf_size_px=size_px,
+            height=6,
+            width=260,
+            justify="left",
+            align_equals=True,
+        )
+        kv_lb.pack(fill="both", expand=True)
+        rows = [f"var_{i} [m]= {(-1 if i % 2 else 1) * (i * 0.125): .4g}" for i in range(30)]
+        rows[1] = "  limit_breached_last_cycle [-]= -0.002063"
+        kv_lb.insert(tk.END, *rows)
+        kv_lb.insert(tk.END, "plain_entry")
+        kv_lb.selection_set(0)
+        kv_lb.update()
+
+        assert kv_lb.size() == 31
+        assert kv_lb._parsed_items[1] == ("limit_breached_last_cycle [-]", True, "= -0.002063")
+        assert kv_lb._parsed_items[-1] == ("plain_entry", False, "")
+        assert kv_lb._img_item_id is not None
+
+        # Scrolling brings offscreen rows into view cleanly
+        assert kv_lb.bbox(29) is None
+        kv_lb.see(29)
+        kv_lb.update()
+        bbox29 = kv_lb.bbox(29)
+        assert bbox29 is not None
+        assert kv_lb.nearest(bbox29[1] + bbox29[3] // 2) == 29
+        lo, hi = kv_lb.yview() or (0.0, 1.0)
+        assert lo > 0.0 and hi <= 1.0
+
+        # Keyboard & wheel navigation update selection cleanly
+        kv_lb._jump_selection(0)
+        kv_lb._move_selection(+2)
+        assert kv_lb.curselection() == (2,)
+        kv_lb._on_wheel_down(None)
+        assert (kv_lb.yview() or (0.0, 1.0))[0] > 0.0
+
+        # Centered listbox (Views) must NOT split at '=' even if view name has '='
+        view_lb = AntialiasedListbox(
+            win,
+            ttf_path=ttf_path,
+            ttf_index=face_idx,
+            ttf_size_px=size_px,
+            height=10,
+            width=260,
+            justify="center",
+            align_equals=False,
+        )
+        view_lb.pack()
+        view_lb.insert(tk.END, "current", "last", "view=1")
+        view_lb.update()
+        assert view_lb.cget("justify") == "center"
+        assert int(view_lb.cget("height")) == 10
+        assert view_lb._parsed_items[2] == ("view=1", False, "")
+    finally:
+        win.destroy()

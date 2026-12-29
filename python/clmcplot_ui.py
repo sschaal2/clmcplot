@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime
+import math
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,18 @@ import tempfile
 import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
-from typing import Callable
+from typing import Any, Callable
+
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+    _HAS_PIL = True
+except ImportError:  # pragma: no cover - fallback when Pillow is unavailable
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageFont = None  # type: ignore[assignment]
+    ImageTk = None  # type: ignore[assignment]
+    _HAS_PIL = False
 
 import matplotlib
 from matplotlib.axes import Axes
@@ -874,6 +886,849 @@ class _PrintDialog(_ModalDialog):
 
 
 # ---------------------------------------------------------------------------
+# FreeType antialiased compact-font listbox (matches MATLAB R2025b uihtml look)
+# ---------------------------------------------------------------------------
+_CONDENSED_FONT_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Roboto Condensed",
+        (
+            "/usr/share/fonts/truetype/roboto/unhinted/RobotoCondensed-Regular.ttf",
+            "/usr/share/fonts/truetype/roboto/RobotoCondensed-Regular.ttf",
+            "/Library/Fonts/RobotoCondensed-Regular.ttf",
+        ),
+    ),
+    (
+        "Arial Narrow",
+        (
+            "/Library/Fonts/Arial Narrow.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Narrow.ttf",
+            "C:/Windows/Fonts/arialn.ttf",
+        ),
+    ),
+    (
+        "Liberation Sans Narrow",
+        (
+            "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSansNarrow-Regular.ttf",
+            "/usr/share/fonts/liberation-narrow/LiberationSansNarrow-Regular.ttf",
+        ),
+    ),
+    (
+        "DejaVu Sans Condensed",
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSansCondensed.ttf",
+        ),
+    ),
+    (
+        "Helvetica Neue",
+        (
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+        ),
+    ),
+    (
+        "Helvetica",
+        (
+            "/System/Library/Fonts/Helvetica.ttc",
+        ),
+    ),
+    (
+        "Arial",
+        (
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+        ),
+    ),
+    (
+        "Liberation Sans",
+        (
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        ),
+    ),
+    (
+        "DejaVu Sans",
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        ),
+    ),
+)
+
+_WIDE_FALLBACK_FAMILIES = frozenset({"DejaVu Sans", "Liberation Sans"})
+
+
+def _parse_hex_rgb(
+    color: str, fallback: tuple[int, int, int] = (255, 255, 255)
+) -> tuple[int, int, int]:
+    s = color.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _resolve_condensed_ttf_font(
+    size_px: int = 13,
+) -> tuple[str, int, str, int] | None:
+    """Locate a condensed sans-serif TrueType/OpenType font for PIL rendering.
+
+    Follows the same font preference chain as MATLAB's ``uihtml`` listboxes:
+    Roboto Condensed -> Arial Narrow -> Liberation Sans Narrow -> DejaVu Sans
+    Condensed -> Helvetica Neue -> Helvetica -> Arial, falling back to bundled
+    Matplotlib DejaVu Sans if necessary. Returns ``(path, face_index, family,
+    resolved_size_px)`` or ``None`` if Pillow is unavailable or no TTF loads.
+    """
+    if not _HAS_PIL or ImageFont is None:
+        return None
+
+    def _try_load(
+        path: Path, index: int, family: str
+    ) -> tuple[str, int, str, int] | None:
+        if not path.is_file():
+            return None
+        if path.suffix.lower() not in {".ttf", ".otf", ".ttc"}:
+            return None
+        resolved_px = (
+            max(11, size_px - 1) if family in _WIDE_FALLBACK_FAMILIES else size_px
+        )
+        try:
+            ImageFont.truetype(str(path), resolved_px, index=index)
+            return (str(path), index, family, resolved_px)
+        except OSError:
+            return None
+
+    fc_match = shutil.which("fc-match")
+    home = Path.home()
+
+    for family, candidate_paths in _CONDENSED_FONT_CANDIDATES:
+        extra_paths: list[Path] = [Path(p) for p in candidate_paths]
+        for raw_p in candidate_paths:
+            name = Path(raw_p).name
+            extra_paths.append(home / ".local" / "share" / "fonts" / name)
+            extra_paths.append(home / "Library" / "Fonts" / name)
+        for p in extra_paths:
+            loaded = _try_load(p, 0, family)
+            if loaded is not None:
+                return loaded
+
+        if fc_match is not None:
+            try:
+                proc = subprocess.run(
+                    [
+                        fc_match,
+                        "-f",
+                        "%{family}\n%{file}\n%{index}\n",
+                        f"{family}:style=Regular",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            if proc is not None and proc.returncode == 0:
+                lines = [ln.strip() for ln in proc.stdout.splitlines()]
+                if len(lines) >= 2:
+                    matched_families = [
+                        part.strip().lower()
+                        for part in lines[0].split(",")
+                        if part.strip()
+                    ]
+                    if any(
+                        family.lower() == mf or family.lower() in mf
+                        for mf in matched_families
+                    ):
+                        try:
+                            face_idx = (
+                                int(lines[2]) if len(lines) >= 3 and lines[2] else 0
+                            )
+                        except ValueError:
+                            face_idx = 0
+                        loaded = _try_load(Path(lines[1]), face_idx, family)
+                        if loaded is not None:
+                            return loaded
+
+    try:
+        bundled = (
+            Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        )
+        loaded = _try_load(bundled, 0, "DejaVu Sans")
+        if loaded is not None:
+            return loaded
+    except Exception:
+        pass
+    return None
+
+
+class AntialiasedListbox(tk.Canvas):
+    """Canvas-backed FreeType antialiased listbox with ``tk.Listbox``-compatible API.
+
+    Solves two Linux Tk limitations while matching MATLAB's compact listboxes:
+    - Uses Pillow FreeType antialiasing when ``uv``/system Tcl/Tk is built without
+      Xft/fontconfig (eliminating jagged X11 bitmap fonts).
+    - Splits ``label= value`` rows at ``=`` into a right-aligned label column and
+      a left-aligned value column so ``=`` aligns cleanly with zero pixel wobble.
+    """
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        ttf_path: str,
+        ttf_index: int = 0,
+        ttf_size_px: int = 13,
+        font: tkfont.Font | str = "",
+        height: int = 10,
+        width: int = 264,
+        bg: str = BG_WHITE,
+        fg: str = FG_BLACK,
+        selectbackground: str = "#b8b8b8",
+        selectforeground: str = FG_BLACK,
+        justify: str = "left",
+        align_equals: bool = False,
+        relief: str = "sunken",
+        bd: int = 1,
+        highlightthickness: int = 0,
+    ) -> None:
+        self._pil_font = ImageFont.truetype(ttf_path, ttf_size_px, index=ttf_index)
+        bbox = self._pil_font.getbbox("Agqy_[]=-0.123", anchor="ls")
+        ink_above = max(8, -int(bbox[1]))
+        ink_below = max(2, int(bbox[3]))
+        self._row_h: int = max(15, ink_above + ink_below + 1)
+        self._pad_y: int = 2
+        self._baseline_dy: int = ink_above + max(
+            0, (self._row_h - (ink_above + ink_below) + 1) // 2
+        )
+
+        self._font_ref: tkfont.Font | str = font
+        self._height_rows: int = max(1, int(height))
+        self._req_width_px: int = max(60, int(width))
+        self._req_height_px: int = self._height_rows * self._row_h + 2 * self._pad_y
+        self._bg_str: str = bg
+        self._fg_str: str = fg
+        self._sel_bg_str: str = selectbackground
+        self._sel_fg_str: str = selectforeground
+        self._bg_rgb = _parse_hex_rgb(bg, (255, 255, 255))
+        self._fg_rgb = _parse_hex_rgb(fg, (0, 0, 0))
+        self._sel_bg_rgb = _parse_hex_rgb(selectbackground, (184, 184, 184))
+        self._sel_fg_rgb = _parse_hex_rgb(selectforeground, (0, 0, 0))
+        self._justify: str = justify
+        self._align_equals: bool = align_equals
+
+        self._items: list[str] = []
+        self._parsed_items: list[tuple[str, bool, str]] = []
+        self._selection: set[int] = set()
+        self._active_idx: int = 0
+        self._y_scroll_px: int = 0
+        self._x_scroll_px: int = 0
+        self._eq_x: int = 182
+        self._content_w: int = self._req_width_px
+        self._last_layout_inner_w: int = -1
+        self._layout_dirty: bool = True
+        self._redraw_dirty: bool = True
+        self._redraw_after_id: str | None = None
+
+        self._yscrollcommand: Callable[..., Any] | None = None
+        self._xscrollcommand: Callable[..., Any] | None = None
+        self._photo: Any = None
+        self._img_item_id: int | None = None
+
+        super().__init__(
+            master,
+            width=self._req_width_px,
+            height=self._req_height_px,
+            bg=bg,
+            relief=relief,
+            bd=bd,
+            highlightthickness=highlightthickness,
+            takefocus=1,
+        )
+
+        self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Button-1>", self._on_button_press, add="+")
+        self.bind("<B1-Motion>", self._on_button_drag, add="+")
+        self.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self.bind("<Button-4>", self._on_wheel_up, add="+")
+        self.bind("<Button-5>", self._on_wheel_down, add="+")
+        self.bind("<Up>", lambda _e: self._move_selection(-1), add="+")
+        self.bind("<Down>", lambda _e: self._move_selection(+1), add="+")
+        self.bind("<Prior>", lambda _e: self._move_selection(-10), add="+")
+        self.bind("<Next>", lambda _e: self._move_selection(+10), add="+")
+        self.bind("<Home>", lambda _e: self._jump_selection(0), add="+")
+        self.bind(
+            "<End>",
+            lambda _e: self._jump_selection(max(0, len(self._items) - 1)),
+            add="+",
+        )
+        self._schedule_redraw()
+
+    # ------------------------------------------------------------------
+    # tk.Listbox compatible introspection & configuration
+    # ------------------------------------------------------------------
+    def cget(self, key: str) -> Any:
+        if key == "font":
+            return (
+                self._font_ref.name
+                if isinstance(self._font_ref, tkfont.Font)
+                else str(self._font_ref)
+            )
+        if key == "justify":
+            return self._justify
+        if key == "height":
+            return self._height_rows
+        if key in ("fg", "foreground"):
+            return self._fg_str
+        return super().cget(key)
+
+    __getitem__ = cget  # type: ignore[assignment]
+
+    def configure(self, cnf: dict[str, Any] | None = None, **kw: Any) -> Any:
+        merged: dict[str, Any] = {}
+        if cnf:
+            merged.update(cnf)
+        merged.update(kw)
+        if not merged:
+            return super().configure()
+
+        ysc = merged.pop("yscrollcommand", None)
+        if ysc is not None:
+            self._yscrollcommand = ysc
+        xsc = merged.pop("xscrollcommand", None)
+        if xsc is not None:
+            self._xscrollcommand = xsc
+        if "font" in merged:
+            self._font_ref = merged.pop("font")
+        if "justify" in merged:
+            self._justify = str(merged.pop("justify"))
+            self._layout_dirty = True
+        if "height" in merged:
+            self._height_rows = max(1, int(merged.pop("height")))
+            self._req_height_px = self._height_rows * self._row_h + 2 * self._pad_y
+            merged["height"] = self._req_height_px
+        for fg_key in ("fg", "foreground"):
+            if fg_key in merged:
+                self._fg_str = str(merged.pop(fg_key))
+                self._fg_rgb = _parse_hex_rgb(self._fg_str, (0, 0, 0))
+                self._redraw_dirty = True
+        for bg_key in ("bg", "background"):
+            if bg_key in merged:
+                self._bg_str = str(merged[bg_key])
+                self._bg_rgb = _parse_hex_rgb(self._bg_str, (255, 255, 255))
+                self._redraw_dirty = True
+        if "selectbackground" in merged:
+            self._sel_bg_str = str(merged.pop("selectbackground"))
+            self._sel_bg_rgb = _parse_hex_rgb(self._sel_bg_str, (184, 184, 184))
+            self._redraw_dirty = True
+        if "selectforeground" in merged:
+            self._sel_fg_str = str(merged.pop("selectforeground"))
+            self._sel_fg_rgb = _parse_hex_rgb(self._sel_fg_str, (0, 0, 0))
+            self._redraw_dirty = True
+
+        res = super().configure(merged) if merged else None
+        self._schedule_redraw()
+        return res
+
+    config = configure  # type: ignore[assignment]
+
+    # ------------------------------------------------------------------
+    # Item & selection manipulation (matches tk.Listbox semantics)
+    # ------------------------------------------------------------------
+    def _resolve_index(self, index: int | str, *, for_insert: bool = False) -> int:
+        n = len(self._items)
+        if index == tk.END or str(index) == "end":
+            return n if for_insert else max(0, n - 1)
+        if str(index) == "active":
+            return max(0, min(n, self._active_idx))
+        idx = int(index)
+        if idx < 0:
+            return 0
+        if for_insert:
+            return min(n, idx)
+        return min(max(0, n - 1), idx)
+
+    def size(self) -> int:
+        return len(self._items)
+
+    def get(
+        self, first: int | str, last: int | str | None = None
+    ) -> str | tuple[str, ...]:
+        if last is None:
+            if not self._items:
+                return ""
+            return self._items[self._resolve_index(first)]
+        if not self._items:
+            return ()
+        start = self._resolve_index(first)
+        stop = self._resolve_index(last)
+        if stop < start:
+            return ()
+        return tuple(self._items[start : stop + 1])
+
+    def insert(self, index: int | str, *elements: Any) -> None:
+        if not elements:
+            return
+        pos = self._resolve_index(index, for_insert=True)
+        new_items = [str(el) for el in elements]
+        self._items[pos:pos] = new_items
+        new_parsed = [self._parse_item(txt) for txt in new_items]
+        self._parsed_items[pos:pos] = new_parsed
+        if self._selection:
+            shift = len(new_items)
+            self._selection = {
+                i + shift if i >= pos else i for i in self._selection
+            }
+        self._layout_dirty = True
+        self._redraw_dirty = True
+        self._schedule_redraw()
+
+    def delete(self, first: int | str, last: int | str | None = None) -> None:
+        if not self._items:
+            return
+        if (first == 0 or str(first) == "0") and (
+            last == tk.END or str(last) == "end"
+        ):
+            self._items.clear()
+            self._parsed_items.clear()
+            self._selection.clear()
+            self._active_idx = 0
+            self._y_scroll_px = 0
+            self._x_scroll_px = 0
+        else:
+            start = self._resolve_index(first)
+            stop = start if last is None else self._resolve_index(last)
+            if stop >= start:
+                del self._items[start : stop + 1]
+                del self._parsed_items[start : stop + 1]
+                removed = stop - start + 1
+                self._selection = {
+                    (i - removed if i > stop else i)
+                    for i in self._selection
+                    if not (start <= i <= stop)
+                }
+                if self._active_idx > stop:
+                    self._active_idx -= removed
+                elif self._active_idx >= start:
+                    self._active_idx = max(0, min(len(self._items) - 1, start))
+        self._layout_dirty = True
+        self._redraw_dirty = True
+        self._schedule_redraw()
+
+    def curselection(self) -> tuple[int, ...]:
+        n = len(self._items)
+        return tuple(sorted(i for i in self._selection if 0 <= i < n))
+
+    def selection_clear(
+        self, first: int | str, last: int | str | None = None
+    ) -> None:
+        if not self._selection:
+            return
+        if (first == 0 or str(first) == "0") and (
+            last == tk.END or str(last) == "end"
+        ):
+            self._selection.clear()
+        elif self._items:
+            start = self._resolve_index(first)
+            stop = start if last is None else self._resolve_index(last)
+            self._selection = {
+                i for i in self._selection if not (start <= i <= stop)
+            }
+        self._redraw_dirty = True
+        self._schedule_redraw()
+
+    def selection_set(
+        self, first: int | str, last: int | str | None = None
+    ) -> None:
+        if not self._items:
+            return
+        start = self._resolve_index(first)
+        stop = start if last is None else self._resolve_index(last)
+        if stop >= start:
+            self._selection.update(range(start, stop + 1))
+            self._redraw_dirty = True
+            self._schedule_redraw()
+
+    def activate(self, index: int | str) -> None:
+        if not self._items:
+            self._active_idx = 0
+            return
+        self._active_idx = self._resolve_index(index)
+        self._redraw_dirty = True
+        self._schedule_redraw()
+
+    # ------------------------------------------------------------------
+    # Geometry, scroll & hit-testing (matches tk.Listbox semantics)
+    # ------------------------------------------------------------------
+    def _border_px(self) -> int:
+        try:
+            bd = int(float(super().cget("borderwidth")))
+            hl = int(float(super().cget("highlightthickness")))
+            return max(0, bd + hl)
+        except (ValueError, tk.TclError):
+            return 1
+
+    def _viewport_size(self) -> tuple[int, int]:
+        try:
+            w = int(self.winfo_width())
+            h = int(self.winfo_height())
+        except tk.TclError:
+            w, h = 1, 1
+        bw = self._border_px()
+        if w <= 1:
+            w = self._req_width_px + 2 * bw
+        if h <= 1:
+            h = self._req_height_px + 2 * bw
+        return (w, h)
+
+    def _inner_size(self) -> tuple[int, int]:
+        w, h = self._viewport_size()
+        bw = self._border_px()
+        return (max(1, w - 2 * bw), max(1, h - 2 * bw))
+
+    def _content_height(self) -> int:
+        if not self._items:
+            return 1
+        return 2 * self._pad_y + len(self._items) * self._row_h
+
+    def _parse_item(self, text: str) -> tuple[str, bool, str]:
+        if self._align_equals:
+            eq_idx = text.find("=")
+            if eq_idx >= 0:
+                return (text[:eq_idx].strip(), True, text[eq_idx:])
+        return (text, False, "")
+
+    def _ensure_layout(self, inner_w: int) -> None:
+        if not self._layout_dirty and self._last_layout_inner_w == inner_w:
+            return
+        self._last_layout_inner_w = inner_w
+        self._layout_dirty = False
+
+        if self._align_equals:
+            base_eq_x = max(168, inner_w - 82)
+            max_lbl_w = 0.0
+            max_rhs_w = 0.0
+            max_plain_w = 0.0
+            for lhs, has_eq, rhs in self._parsed_items:
+                if has_eq:
+                    lw = self._pil_font.getlength(lhs)
+                    rw = self._pil_font.getlength(rhs)
+                    if lw > max_lbl_w:
+                        max_lbl_w = lw
+                    if rw > max_rhs_w:
+                        max_rhs_w = rw
+                else:
+                    pw = self._pil_font.getlength(lhs)
+                    if pw > max_plain_w:
+                        max_plain_w = pw
+            self._eq_x = max(base_eq_x, int(math.ceil(max_lbl_w)) + 8)
+            self._content_w = max(
+                inner_w,
+                self._eq_x + int(math.ceil(max_rhs_w)) + 8,
+                int(math.ceil(max_plain_w)) + 12,
+            )
+        else:
+            max_w = max(
+                (self._pil_font.getlength(lhs) for lhs, _heq, _rhs in self._parsed_items),
+                default=0.0,
+            )
+            self._eq_x = 0
+            self._content_w = max(inner_w, int(math.ceil(max_w)) + 12)
+
+    def _clamp_scroll(self, inner_w: int, inner_h: int) -> None:
+        max_y = max(0, self._content_height() - inner_h)
+        max_x = max(0, self._content_w - inner_w)
+        self._y_scroll_px = max(0, min(max_y, self._y_scroll_px))
+        self._x_scroll_px = max(0, min(max_x, self._x_scroll_px))
+
+    def yview(self, *args: Any) -> tuple[float, float] | None:
+        inner_w, inner_h = self._inner_size()
+        self._ensure_layout(inner_w)
+        content_h = self._content_height()
+        if not args:
+            self._clamp_scroll(inner_w, inner_h)
+            if content_h <= inner_h:
+                return (0.0, 1.0)
+            return (
+                self._y_scroll_px / content_h,
+                min(1.0, (self._y_scroll_px + inner_h) / content_h),
+            )
+        cmd = str(args[0])
+        if cmd == "moveto" and len(args) >= 2:
+            frac = float(args[1])
+            self._y_scroll_px = int(round(frac * content_h))
+        elif cmd == "scroll" and len(args) >= 3:
+            count = int(float(args[1]))
+            what = str(args[2])
+            if what.startswith("page"):
+                step = max(self._row_h, inner_h - self._row_h)
+            else:
+                step = self._row_h
+            self._y_scroll_px += count * step
+        self._clamp_scroll(inner_w, inner_h)
+        self._redraw_dirty = True
+        self._schedule_redraw()
+        return None
+
+    def yview_moveto(self, fraction: float | str) -> None:
+        self.yview("moveto", float(fraction))
+
+    def xview(self, *args: Any) -> tuple[float, float] | None:
+        inner_w, inner_h = self._inner_size()
+        self._ensure_layout(inner_w)
+        content_w = max(1, self._content_w)
+        if not args:
+            self._clamp_scroll(inner_w, inner_h)
+            if content_w <= inner_w:
+                return (0.0, 1.0)
+            return (
+                self._x_scroll_px / content_w,
+                min(1.0, (self._x_scroll_px + inner_w) / content_w),
+            )
+        cmd = str(args[0])
+        if cmd == "moveto" and len(args) >= 2:
+            frac = float(args[1])
+            self._x_scroll_px = int(round(frac * content_w))
+        elif cmd == "scroll" and len(args) >= 3:
+            count = int(float(args[1]))
+            what = str(args[2])
+            step = max(12, inner_w // 2) if what.startswith("page") else 18
+            self._x_scroll_px += count * step
+        self._clamp_scroll(inner_w, inner_h)
+        self._redraw_dirty = True
+        self._schedule_redraw()
+        return None
+
+    def xview_moveto(self, fraction: float | str) -> None:
+        self.xview("moveto", float(fraction))
+
+    def see(self, index: int | str) -> None:
+        if not self._items:
+            return
+        idx = self._resolve_index(index)
+        inner_w, inner_h = self._inner_size()
+        self._ensure_layout(inner_w)
+        row_top = self._pad_y + idx * self._row_h
+        row_bot = row_top + self._row_h
+        if row_top < self._y_scroll_px:
+            self._y_scroll_px = max(0, row_top - self._pad_y)
+        elif row_bot > self._y_scroll_px + inner_h:
+            extra_pad = self._pad_y if idx == len(self._items) - 1 else 0
+            self._y_scroll_px = row_bot - inner_h + extra_pad
+        self._clamp_scroll(inner_w, inner_h)
+        self._redraw_dirty = True
+        self._schedule_redraw()
+
+    def bbox(self, index: int | str) -> tuple[int, int, int, int] | None:
+        if not self._items:
+            return None
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            idx = self._resolve_index(index)
+        if idx < 0 or idx >= len(self._items):
+            return None
+        inner_w, inner_h = self._inner_size()
+        bw = self._border_px()
+        self._clamp_scroll(inner_w, inner_h)
+        y_top = bw + self._pad_y + idx * self._row_h - self._y_scroll_px
+        if y_top + self._row_h <= bw or y_top >= bw + inner_h:
+            return None
+        return (bw, y_top, inner_w, self._row_h)
+
+    def nearest(self, y: int | float) -> int:
+        if not self._items:
+            return 0
+        bw = self._border_px()
+        idx = int(
+            (float(y) - (bw + self._pad_y) + self._y_scroll_px) // self._row_h
+        )
+        return max(0, min(len(self._items) - 1, idx))
+
+    # ------------------------------------------------------------------
+    # Event handlers & PIL FreeType rasterization
+    # ------------------------------------------------------------------
+    def _on_configure(self, _event: tk.Event) -> None:
+        self._redraw_dirty = True
+        self._schedule_redraw()
+
+    def _on_button_press(self, event: tk.Event) -> None:
+        try:
+            self.focus_set()
+        except tk.TclError:
+            pass
+        if not self._items:
+            return
+        idx = self.nearest(event.y)
+        bbox = self.bbox(idx)
+        if bbox is not None and bbox[1] <= event.y <= bbox[1] + bbox[3]:
+            self.selection_clear(0, tk.END)
+            self.selection_set(idx)
+            self.activate(idx)
+
+    def _on_button_drag(self, event: tk.Event) -> None:
+        if not self._items:
+            return
+        idx = self.nearest(event.y)
+        self.selection_clear(0, tk.END)
+        self.selection_set(idx)
+        self.activate(idx)
+        self.see(idx)
+
+    def _on_mousewheel(self, event: tk.Event) -> str:
+        delta = getattr(event, "delta", 0)
+        if delta == 0:
+            return "break"
+        step = (-1 if delta > 0 else 1) if abs(delta) < 120 else -int(delta / 120)
+        self.yview("scroll", step * 3, "units")
+        return "break"
+
+    def _on_wheel_up(self, _event: tk.Event) -> str:
+        self.yview("scroll", -3, "units")
+        return "break"
+
+    def _on_wheel_down(self, _event: tk.Event) -> str:
+        self.yview("scroll", 3, "units")
+        return "break"
+
+    def _move_selection(self, delta: int) -> str:
+        if not self._items:
+            return "break"
+        sel = self.curselection()
+        cur = sel[0] if sel else self._active_idx
+        nxt = max(0, min(len(self._items) - 1, cur + delta))
+        self.selection_clear(0, tk.END)
+        self.selection_set(nxt)
+        self.activate(nxt)
+        self.see(nxt)
+        return "break"
+
+    def _jump_selection(self, target: int) -> str:
+        if not self._items:
+            return "break"
+        nxt = max(0, min(len(self._items) - 1, target))
+        self.selection_clear(0, tk.END)
+        self.selection_set(nxt)
+        self.activate(nxt)
+        self.see(nxt)
+        return "break"
+
+    def destroy(self) -> None:
+        if self._redraw_after_id is not None:
+            try:
+                self.after_cancel(self._redraw_after_id)
+            except tk.TclError:
+                pass
+            self._redraw_after_id = None
+        super().destroy()
+
+    def _schedule_redraw(self) -> None:
+        if self._redraw_after_id is None:
+            try:
+                self._redraw_after_id = self.after_idle(self._flush_redraw)
+            except tk.TclError:
+                self._redraw_after_id = None
+
+    def _flush_redraw(self) -> None:
+        self._redraw_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if not self._redraw_dirty and not self._layout_dirty:
+            return
+        self.render_now()
+
+    def _notify_scrollbars(self) -> None:
+        if self._yscrollcommand is not None:
+            lo, hi = self.yview() or (0.0, 1.0)
+            self._yscrollcommand(lo, hi)
+        if self._xscrollcommand is not None:
+            lo, hi = self.xview() or (0.0, 1.0)
+            self._xscrollcommand(lo, hi)
+
+    def render_now(self) -> None:
+        """Render visible rows immediately using Pillow FreeType antialiasing."""
+        self._redraw_dirty = False
+        inner_w, inner_h = self._inner_size()
+        bw = self._border_px()
+        self._ensure_layout(inner_w)
+        self._clamp_scroll(inner_w, inner_h)
+        self._notify_scrollbars()
+
+        img = Image.new("RGB", (inner_w, inner_h), self._bg_rgb)
+        if self._items:
+            draw = ImageDraw.Draw(img)
+            n = len(self._items)
+            first_idx = max(0, (self._y_scroll_px - self._pad_y) // self._row_h)
+            last_idx = min(
+                n,
+                (
+                    (self._y_scroll_px + inner_h - self._pad_y + self._row_h - 1)
+                    // self._row_h
+                )
+                + 1,
+            )
+            center_x = max(inner_w, self._content_w) // 2 - self._x_scroll_px
+            for i in range(first_idx, last_idx):
+                y0 = self._pad_y + i * self._row_h - self._y_scroll_px
+                y1 = y0 + self._row_h
+                is_sel = i in self._selection
+                if is_sel:
+                    draw.rectangle([0, y0, inner_w - 1, y1 - 1], fill=self._sel_bg_rgb)
+                fg = self._sel_fg_rgb if is_sel else self._fg_rgb
+                y_base = y0 + self._baseline_dy
+                lhs, has_eq, rhs = self._parsed_items[i]
+                if has_eq:
+                    eq_x_screen = self._eq_x - self._x_scroll_px
+                    draw.text(
+                        (eq_x_screen - 1, y_base),
+                        lhs,
+                        font=self._pil_font,
+                        fill=fg,
+                        anchor="rs",
+                    )
+                    draw.text(
+                        (eq_x_screen + 1, y_base),
+                        rhs,
+                        font=self._pil_font,
+                        fill=fg,
+                        anchor="ls",
+                    )
+                elif self._justify == "center":
+                    draw.text(
+                        (center_x, y_base),
+                        lhs,
+                        font=self._pil_font,
+                        fill=fg,
+                        anchor="ms",
+                    )
+                else:
+                    draw.text(
+                        (6 - self._x_scroll_px, y_base),
+                        lhs,
+                        font=self._pil_font,
+                        fill=fg,
+                        anchor="ls",
+                    )
+
+        self._photo = ImageTk.PhotoImage(img)
+        if self._img_item_id is None:
+            self._img_item_id = self.create_image(
+                bw, bw, anchor="nw", image=self._photo
+            )
+        else:
+            self.coords(self._img_item_id, bw, bw)
+            self.itemconfigure(self._img_item_id, image=self._photo)
+
+
+# ---------------------------------------------------------------------------
 # Main two-window CLMCPLOT application
 # ---------------------------------------------------------------------------
 class ClmcplotApp:
@@ -896,6 +1751,9 @@ class ClmcplotApp:
         self._temp_files: list[Path] = []
         self._suptitle: Text | None = None
 
+        self._cached_prefix_key: tuple[int, int, tuple[int, ...]] | None = None
+        self._cached_prefixes: list[str] = []
+
         # Single Tk root owns CLMCPLOT-Command; CLMCPLOT-Data is a Toplevel.
         self.cmd_win: tk.Tk = root if root is not None else tk.Tk()
         self.data_win: tk.Toplevel = tk.Toplevel(self.cmd_win)
@@ -910,15 +1768,14 @@ class ClmcplotApp:
             screen_w, screen_h, screensize=screensize, workarea=workarea
         )
 
-        # Pick crisp monospace & UI fonts; headers, listings & buttons use comfortable readable sizes.
+        # Pick crisp FreeType / Tk fonts matching MATLAB R2025b's compact listboxes.
+        self._condensed_ttf = _resolve_condensed_ttf_font(size_px=13)
         self._header_font = tkfont.Font(
             root=self.cmd_win, family="TkDefaultFont", size=10, weight="bold"
         )
         self._btn_font = self._select_button_font(preferred_size=10, fallback_size=9)
         self._mono_font = self._select_mono_font(preferred_size=9, fallback_size=8)
-        self._list_font = self._select_mono_font(
-            preferred_size=10, fallback_size=9, max_chars=32
-        )
+        self._list_font = self._select_list_font(preferred_size=10, fallback_size=9)
 
         # Matplotlib artist tracking (rebuilt only on subplot count change)
         self._main_axes: list[Axes] = []
@@ -995,6 +1852,65 @@ class ClmcplotApp:
             return font
         return tkfont.Font(root=self.cmd_win, family=family, size=fallback_size)
 
+    def _select_list_font(
+        self,
+        preferred_size: int = 10,
+        fallback_size: int = 9,
+    ) -> tkfont.Font:
+        """Select compact sans-serif font (or clean monospace fallback without PIL)."""
+        if self._condensed_ttf is not None:
+            _path, _idx, ttf_family, _px = self._condensed_ttf
+            available = {f.lower(): f for f in tkfont.families(self.cmd_win)}
+            family = available.get(ttf_family.lower(), self._mono_font.cget("family"))
+            return tkfont.Font(root=self.cmd_win, family=family, size=preferred_size)
+        return tkfont.Font(
+            root=self.cmd_win,
+            family=self._mono_font.cget("family"),
+            size=preferred_size
+            if int(self._mono_font.cget("size")) >= preferred_size
+            else fallback_size,
+        )
+
+    def _create_listbox(
+        self,
+        parent: tk.Misc,
+        *,
+        height: int,
+        justify: str = "left",
+        align_equals: bool = False,
+    ) -> AntialiasedListbox | tk.Listbox:
+        """Create an antialiased condensed-font Canvas listbox, or monospace fallback."""
+        if self._condensed_ttf is not None:
+            ttf_path, ttf_index, _family, size_px = self._condensed_ttf
+            return AntialiasedListbox(
+                parent,
+                ttf_path=ttf_path,
+                ttf_index=ttf_index,
+                ttf_size_px=size_px,
+                font=self._list_font,
+                height=height,
+                width=COMMAND_WINDOW_WIDTH - 34,
+                bg=BG_WHITE,
+                fg=FG_BLACK,
+                justify=justify,
+                align_equals=align_equals,
+                relief="sunken",
+                bd=1,
+            )
+        return tk.Listbox(
+            parent,
+            height=height,
+            bg=BG_WHITE,
+            fg=FG_BLACK,
+            font=self._list_font,
+            justify=justify,
+            selectmode=tk.BROWSE,
+            exportselection=False,
+            activestyle="none",
+            relief="sunken",
+            bd=1,
+        )
+
     def _build_command_window(self, geom: tuple[int, int, int, int]) -> None:
         w, h, x, y = geom
         self.cmd_win.title("CLMCPLOT-Command")
@@ -1070,18 +1986,8 @@ class ClmcplotApp:
         view_frame = tk.Frame(self.cmd_win, bg=BG_WINDOW)
         view_frame.pack(side="bottom", fill="x", padx=10, pady=(0, 5))
 
-        self.view_listbox = tk.Listbox(
-            view_frame,
-            height=10,
-            bg=BG_WHITE,
-            fg=FG_BLACK,
-            font=self._list_font,
-            justify="center",
-            selectmode=tk.BROWSE,
-            exportselection=False,
-            activestyle="none",
-            relief="sunken",
-            bd=1,
+        self.view_listbox = self._create_listbox(
+            view_frame, height=10, justify="center", align_equals=False
         )
         view_scroll = tk.Scrollbar(
             view_frame, orient="vertical", width=12, command=self.view_listbox.yview
@@ -1111,17 +2017,8 @@ class ClmcplotApp:
         var_frame.rowconfigure(0, weight=1)
         var_frame.columnconfigure(0, weight=1)
 
-        self.var_listbox = tk.Listbox(
-            var_frame,
-            height=2,
-            bg=BG_WHITE,
-            fg=FG_BLACK,
-            font=self._list_font,
-            selectmode=tk.BROWSE,
-            exportselection=False,
-            activestyle="none",
-            relief="sunken",
-            bd=1,
+        self.var_listbox = self._create_listbox(
+            var_frame, height=2, justify="left", align_equals=True
         )
         var_vscroll = tk.Scrollbar(
             var_frame, orient="vertical", width=12, command=self.var_listbox.yview
@@ -1464,8 +2361,42 @@ class ClmcplotApp:
     # ------------------------------------------------------------------
     # Variable & View Listbox helpers
     # ------------------------------------------------------------------
+    def _format_aligned_variable_rows(self) -> list[str]:
+        """Format variable rows for either 2-column ``AntialiasedListbox`` or fallback."""
+        ds = self.state.dataset
+        fmap = self.state.fmap
+        if ds is None or not fmap:
+            return []
+
+        has_rows = ds.rows > 0
+        row_idx = min(max(0, self.state.cursor_idx), ds.rows - 1) if has_rows else 0
+
+        if isinstance(self.var_listbox, AntialiasedListbox):
+            return [
+                f"{ds.vars[col_idx].display_label}= {float(ds.data[row_idx, col_idx]) if has_rows else 0.0: .4g}"
+                for col_idx in fmap
+            ]
+
+        cache_key = (id(ds), len(ds.vars), tuple(fmap))
+        if self._cached_prefix_key != cache_key:
+            labels = [ds.vars[col].display_label for col in fmap]
+            sp_w = max(1.0, float(self._list_font.measure(" ")))
+            widths = [self._list_font.measure(lbl) for lbl in labels]
+            target_px = min(192, max(145, max(widths)))
+            self._cached_prefixes = [
+                (" " * max(0, round((target_px - w) / sp_w))) + lbl + "="
+                for lbl, w in zip(labels, widths)
+            ]
+            self._cached_prefix_key = cache_key
+
+        rows: list[str] = []
+        for col_idx, prefix in zip(fmap, self._cached_prefixes):
+            val = float(ds.data[row_idx, col_idx]) if has_rows else 0.0
+            rows.append(f"{prefix} {val: .4g}")
+        return rows
+
     def _rebuild_variable_listbox(self, preserve_scroll: bool = False) -> None:
-        """Repopulate variable listbox from ``state.format_variable_rows()``."""
+        """Repopulate variable listbox with pixel-aligned formatted rows."""
         y_frac = 0.0
         x_frac = 0.0
         prev_sel: tuple[int, ...] = ()
@@ -1474,7 +2405,7 @@ class ClmcplotApp:
             x_frac = self.var_listbox.xview()[0]
             prev_sel = self.var_listbox.curselection()
 
-        rows = self.state.format_variable_rows()
+        rows = self._format_aligned_variable_rows()
         self.var_listbox.delete(0, tk.END)
         if rows:
             self.var_listbox.insert(tk.END, *rows)
@@ -1728,7 +2659,9 @@ class ClmcplotApp:
         self._rebuild_variable_listbox(preserve_scroll=False)
         return "break"
 
-    def _listbox_hit_index(self, lb: tk.Listbox, y: int) -> int | None:
+    def _listbox_hit_index(
+        self, lb: AntialiasedListbox | tk.Listbox, y: int
+    ) -> int | None:
         if lb.size() == 0:
             return None
         idx = int(lb.nearest(y))
@@ -1740,7 +2673,10 @@ class ClmcplotApp:
         return idx
 
     def _activate_listbox_click(
-        self, lb: tk.Listbox, event: tk.Event, handler: Callable[[int], ActionResult]
+        self,
+        lb: AntialiasedListbox | tk.Listbox,
+        event: tk.Event,
+        handler: Callable[[int], ActionResult],
     ) -> None:
         idx = self._listbox_hit_index(lb, event.y)
         if idx is None:
@@ -1751,7 +2687,7 @@ class ClmcplotApp:
         self._dispatch_action_result(handler(idx))
 
     def _activate_listbox_key(
-        self, lb: tk.Listbox, handler: Callable[[int], ActionResult]
+        self, lb: AntialiasedListbox | tk.Listbox, handler: Callable[[int], ActionResult]
     ) -> str:
         sel = lb.curselection()
         if not sel:

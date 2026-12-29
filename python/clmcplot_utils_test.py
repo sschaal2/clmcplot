@@ -10,8 +10,13 @@ import tempfile
 
 
 def _maybe_reexec_into_venv() -> None:
-    """Re-exec with sibling `.venv/bin/python` when invoked directly."""
-    venv_dir = Path(__file__).resolve().parent / ".venv"
+    """Re-exec with repo `.venv/bin/python` when invoked directly."""
+    script = Path(__file__).resolve()
+    here = script.parent
+    venv_dir = next(
+        (d for d in (here / ".venv", here.parent / ".venv") if (d / "bin" / "python").is_file()),
+        here.parent / ".venv",
+    )
     venv_python = venv_dir / "bin" / "python"
     if not venv_python.is_file():
         return
@@ -22,7 +27,7 @@ def _maybe_reexec_into_venv() -> None:
         return
     os.execv(
         str(venv_python),
-        [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+        [str(venv_python), str(script), *sys.argv[1:]],
     )
 
 
