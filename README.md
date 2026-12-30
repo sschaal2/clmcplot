@@ -25,16 +25,21 @@ Interactive time-series and phase-portrait viewer for robotics and control traje
 
 The recommended way to install and run the Python version on Linux (including gLinux / Debian / Ubuntu) and macOS is with [`uv`](https://docs.astral.sh/uv/) and Python `3.11`.
 
-### 1. Linux (gLinux / Debian / Ubuntu)
+### 1. Linux (Debian / Ubuntu / gLinux)
 
-Install prerequisites (`git`, `curl`, optional X11/printing/viewer helpers if not already installed):
+Install runtime helpers and optional font/display packages (`git`, `curl`, optional X11/printing/viewer/font helpers):
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git curl x11-xserver-utils x11-utils xdg-utils cups-client
+sudo apt-get install -y git curl x11-xserver-utils x11-utils xdg-utils cups-client \
+  fonts-roboto-unhinted fontconfig
 ```
 
-> **Note:** `x11-xserver-utils` (`xrandr`) and `x11-utils` (`xprop`) are optional; when present under X11/XWayland, `clmcplot` uses them to detect per-monitor bounds and avoid desktop docks/toolbars. `cups-client` (`lp`/`lpstat`) and `xdg-utils` (`xdg-open`) are only used by the `Print` dialog.
+> **Optional package notes:**
+> - `x11-xserver-utils` (`xrandr`) and `x11-utils` (`xprop`) are optional; under X11/XWayland, `clmcplot` uses them to detect per-monitor bounds and avoid desktop docks/toolbars.
+> - `cups-client` (`lp`/`lpstat`) and `xdg-utils` (`xdg-open`) are only needed by the `Print` dialog.
+> - `fonts-roboto-unhinted` (or `fonts-liberation-sans-narrow` / `fonts-dejavu-extra`) plus `fontconfig` (`fc-match`) are optional; when present, `clmcplot` renders compact condensed fonts matching MATLAB rather than falling back to Matplotlib's wider bundled `DejaVuSans.ttf`.
+> - For headless testing (`xvfb-run`), also install `xvfb`.
 
 Install `uv` (if not already available):
 
@@ -42,7 +47,7 @@ Install `uv` (if not already available):
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Clone the repository and create the `.venv` environment (Python 3.11 with Tk support + `numpy`, `scipy`, `matplotlib`):
+Clone the repository and create the `.venv` environment (standalone Python 3.11 with Tk support + `numpy`, `scipy`, `matplotlib`, `pillow`):
 
 ```bash
 git clone https://github.com/sschaal2/clmcplot.git
@@ -50,7 +55,7 @@ cd clmcplot
 uv sync
 ```
 
-*(Alternative without `uv`: `sudo apt-get install -y python3.11 python3.11-tk python3.11-venv`, create a venv, and run `pip install -e .`.)*
+*(Alternative without `uv` — **only on distros/PPAs that package `python3.11`**; on newer Ubuntu/Debian such as 24.04 where `python3.11` is absent from default `apt` repos, use `uv` above instead: `sudo apt-get install -y python3.11 python3.11-tk python3.11-venv`, create a venv with `python3.11 -m venv .venv`, and run `.venv/bin/pip install -e .`.)*
 
 ### 2. macOS (Apple Silicon & Intel)
 
@@ -91,13 +96,15 @@ Pick either option (both work on Linux/gLinux and macOS as long as `~/.local/bin
 
 ### System-wide Linux installation (all users)
 
-To expose `clmcplot` to every user on a Linux machine, install both the environment and its Python runtime in a world-readable shared directory (such as `/opt/clmcplot`) rather than under a single user's `$HOME` or `/root`:
+To expose `clmcplot` to every user on a Linux machine, install `uv`, Python 3.11, and the environment in shared world-readable directories (such as `/usr/local/bin` and `/opt/clmcplot`) rather than under a single user's `$HOME` or `/root`:
 
-- **With `uv` (recommended when the system Python is not 3.11):**
+- **With `uv` (recommended — works on Ubuntu 24.04+ and distros without `python3.11` in `apt`):**
 
-  Ensure X11/printing helpers from step 1 (`x11-xserver-utils x11-utils xdg-utils cups-client`) are installed, then clone and sync into `/opt/clmcplot` while keeping `uv`'s managed Python 3.11 inside `/opt` (not `/root/.local/share/uv`):
+  Install the runtime prerequisites from step 1 (`git curl x11-xserver-utils x11-utils xdg-utils cups-client` and optionally `fonts-roboto-unhinted fontconfig`), install `uv` system-wide into `/usr/local/bin` (so `sudo` finds it), and sync into `/opt/clmcplot` keeping `uv`'s managed Python 3.11 inside `/opt` instead of `/root/.local/share/uv`:
 
   ```bash
+  curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_UNMANAGED_INSTALL="/usr/local/bin" sh
+
   sudo git clone https://github.com/sschaal2/clmcplot.git /opt/clmcplot
   sudo env \
     UV_PYTHON_INSTALL_DIR=/opt/clmcplot/.uv-python \
@@ -107,9 +114,9 @@ To expose `clmcplot` to every user on a Linux machine, install both the environm
   sudo ln -sf /opt/clmcplot/.venv/bin/clmcplot /usr/local/bin/clmcplot
   ```
 
-  *(Alternatively, for a binary-only install without keeping `/opt/clmcplot`: `sudo env UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_COMPILE_BYTECODE=1 uv tool install git+https://github.com/sschaal2/clmcplot.git && sudo chmod -R a+rX /opt/uv`.)*
+  *(Note: if a machine has a global `uv.toml` pointing to an unreachable package mirror, add `--default-index https://pypi.org/simple --no-config` to `uv sync`. For a binary-only install without keeping `/opt/clmcplot`, use: `sudo env UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_COMPILE_BYTECODE=1 uv tool install git+https://github.com/sschaal2/clmcplot.git && sudo chmod -R a+rX /opt/uv`.)*
 
-- **Without `uv` (using system `python3.11`):**
+- **Without `uv` (only if `python3.11`, `python3.11-tk`, and `python3.11-venv` exist in your distro's `apt` repos):**
 
   ```bash
   sudo apt-get install -y python3.11 python3.11-tk python3.11-venv
@@ -211,7 +218,7 @@ uv run pytest
 uv run pytest python/clmcplot_utils_test.py python/tests
 ```
 
-On headless Linux servers (without an active `DISPLAY`), wrap GUI tests with `xvfb-run -a`:
+On headless Linux servers (without an active `DISPLAY`), install `xvfb` (`sudo apt-get install -y xvfb`) and wrap GUI tests with `xvfb-run -a`:
 
 ```bash
 xvfb-run -a uv run pytest python/clmcplot_utils_test.py python/tests
