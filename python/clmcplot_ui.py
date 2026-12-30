@@ -431,7 +431,9 @@ def subplot_tick_style(n_subplots: int) -> tuple[int, int]:
     return 7, 3
 
 
-def compute_finite_ylim(values: np.ndarray) -> tuple[float, float]:
+def compute_finite_ylim(
+    values: np.ndarray, *, pad_fraction: float = 0.05
+) -> tuple[float, float]:
     """Compute a padded ``(y_lo, y_hi)`` range handling NaN/Inf and flat curves."""
     if values.size == 0:
         return (0.0, 1.0)
@@ -440,10 +442,15 @@ def compute_finite_ylim(values: np.ndarray) -> tuple[float, float]:
         return (0.0, 1.0)
     y_lo = float(np.min(finite))
     y_hi = float(np.max(finite))
-    if y_hi == y_lo:
-        pad = max(1.0, abs(y_lo) * 0.1) if y_lo != 0.0 else 1.0
-        return (y_lo - pad, y_hi + pad)
-    pad = 0.05 * (y_hi - y_lo)
+    span = y_hi - y_lo
+    min_span = 1e-12 * max(1.0, abs(y_lo), abs(y_hi))
+    if span <= min_span:
+        y_mid = 0.5 * (y_lo + y_hi)
+        if y_mid == 0.0:
+            return (-1.0, 1.0)
+        pad = max(1e-6, abs(y_mid) * 0.1)
+        return (y_mid - pad, y_mid + pad)
+    pad = pad_fraction * span
     return (y_lo - pad, y_hi + pad)
 
 
@@ -2302,17 +2309,63 @@ class ClmcplotApp:
         """Return ``(i0, i1)`` with 1-sample boundary padding around ``xlim_zoom``."""
         x_min, x_max = self.state.xlim_zoom
         rows = ds.rows
-        freq = ds.freq
-        i0 = max(0, int(np.floor(x_min * freq)) - 2)
-        i1 = min(rows, int(np.ceil(x_max * freq)) + 1)
+        if rows <= 0 or ds.t.size == 0:
+            return (0, 0)
+        i0 = max(0, int(np.searchsorted(ds.t, x_min, side="left")) - 1)
+        i1 = min(rows, int(np.searchsorted(ds.t, x_max, side="right")) + 1)
         if i1 <= i0:
             c = self.state.cursor_idx
             i0 = max(0, min(rows - 1, c - 1))
             i1 = min(rows, c + 2)
         return i0, i1
 
+    def _visible_zoom_ylim(
+        self,
+        ds: ClmcplotDataset,
+        var_indices: list[int],
+        x_min: float,
+        x_max: float,
+    ) -> tuple[float, float]:
+        """Compute tight Y limits over samples and segment crossings inside ``[x_min, x_max]``."""
+        rows = ds.rows
+        if rows <= 0 or ds.t.size == 0 or not var_indices:
+            return (0.0, 1.0)
+
+        j0 = int(np.searchsorted(ds.t, x_min, side="left"))
+        j1 = int(np.searchsorted(ds.t, x_max, side="right"))
+        chunks: list[np.ndarray] = []
+        if j1 > j0:
+            chunks.append(ds.data[j0:j1, var_indices].ravel())
+
+        # Include linearly interpolated entry/exit points where segments cross
+        # x_min or x_max so high zoom or sparse sampling never clips sloped traces.
+        if 0 < j0 < rows:
+            t0 = float(ds.t[j0 - 1])
+            t1 = float(ds.t[j0])
+            if t0 < x_min < t1:
+                alpha = (x_min - t0) / (t1 - t0)
+                y0 = ds.data[j0 - 1, var_indices]
+                y1 = ds.data[j0, var_indices]
+                chunks.append(y0 + alpha * (y1 - y0))
+
+        if 0 < j1 < rows:
+            t0 = float(ds.t[j1 - 1])
+            t1 = float(ds.t[j1])
+            if t0 < x_max < t1:
+                alpha = (x_max - t0) / (t1 - t0)
+                y0 = ds.data[j1 - 1, var_indices]
+                y1 = ds.data[j1, var_indices]
+                chunks.append(y0 + alpha * (y1 - y0))
+
+        if not chunks:
+            edge = min(max(0, j0), rows - 1)
+            chunks.append(ds.data[edge, var_indices])
+
+        visible_vals = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        return compute_finite_ylim(visible_vals, pad_fraction=0.02)
+
     def _update_zoom_subplot(self, idx: int) -> None:
-        """Fast zoom window update: xlim, O(1) visible-window ylim, optional slice."""
+        """Fast zoom window update: xlim, tight visible-window ylim, optional slice."""
         ax_zoom = self._zoom_axes[idx]
         x_min, x_max = self.state.xlim_zoom
         t_cur = self.state.cursor_time
@@ -2328,7 +2381,6 @@ class ClmcplotApp:
         ds = self.state.dataset
         assert ds is not None
         rows = ds.rows
-        freq = ds.freq
 
         # Slice line data for large logs so zoom rendering stays O(window).
         i0, i1 = self._zoom_slice_bounds(ds)
@@ -2337,12 +2389,7 @@ class ClmcplotApp:
             for line, col in zip(self._zoom_lines[idx], var_indices):
                 line.set_data(t_vis, ds.data[i0:i1, col])
 
-        # Compute Y limits strictly over samples inside [x_min, x_max] (MATLAB parity).
-        j0 = max(0, int(np.ceil(x_min * freq)) - 1)
-        j1 = min(rows, int(np.floor(x_max * freq)))
-        if j1 <= j0:
-            j0, j1 = i0, i1
-        ax_zoom.set_ylim(*compute_finite_ylim(ds.data[j0:j1, var_indices]))
+        ax_zoom.set_ylim(*self._visible_zoom_ylim(ds, var_indices, x_min, x_max))
 
     def _update_zoom_axes(self) -> None:
         for i in range(len(self._zoom_axes)):

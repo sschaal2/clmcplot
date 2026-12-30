@@ -198,7 +198,9 @@ def test_subplot_tick_style_finite_ylim_and_elide() -> None:
     assert subplot_tick_style(8) == (8, 4)
     assert subplot_tick_style(12) == (7, 3)
 
-    assert compute_finite_ylim(np.array([5.0, 5.0, 5.0])) == (4.0, 6.0)
+    assert compute_finite_ylim(np.array([0.0, 0.0])) == (-1.0, 1.0)
+    assert compute_finite_ylim(np.array([5.0, 5.0, 5.0])) == pytest.approx((4.5, 5.5))
+    assert compute_finite_ylim(np.array([0.002, 0.002])) == pytest.approx((0.0018, 0.0022))
     assert compute_finite_ylim(np.array([np.nan, np.inf])) == (0.0, 1.0)
     lo, hi = compute_finite_ylim(np.array([0.0, 10.0]))
     assert lo == pytest.approx(-0.5)
@@ -762,3 +764,53 @@ def test_antialiased_listbox_two_column_center_scroll_and_filter_stability(
         assert view_lb._parsed_items[2] == ("view=1", False, "")
     finally:
         win.destroy()
+
+
+def test_ui_zoom_vertical_scale_maximizes_visible_resolution(
+    ui_app: ClmcplotApp, tmp_path: Path
+) -> None:
+    freq = 100.0
+    rows = 500
+    t = 100.0 + np.arange(rows, dtype=np.float64) / freq
+    # s0: small ripple +-0.01 around t=100s, +100 spike near t=104s
+    s0 = 0.01 * np.sin(2.0 * np.pi * 2.0 * (t - 100.0))
+    s0[400:] += 100.0
+    # s1: small nonzero flat segment 0.002 around t=100s, step to 5.0 at t=103s
+    s1 = np.full(rows, 0.002, dtype=np.float64)
+    s1[300:] = 5.0
+    # s2: steep ramp crossing tight zoom boundaries
+    s2 = 20.0 * (t - 100.0)
+    ds = ClmcplotDataset(
+        data=np.column_stack([s0, s1, s2]),
+        vars=[VarSpec("s0", "m"), VarSpec("s1", "m"), VarSpec("s2", "m")],
+        freq=freq,
+        t=t,
+        fname="d00088",
+        file_path=tmp_path / "d00088",
+    )
+    ui_app.load_dataset(ds)
+    for idx in range(3):
+        ui_app.state.add_var_to_subplot(idx, idx)
+    ui_app._redraw_all_subplots()
+
+    # Sub 0: tight scale around +-0.01 (not main plot's +100 spike)
+    z0_lo, z0_hi = ui_app._zoom_axes[0].get_ylim()
+    assert z0_lo >= -0.02 and z0_hi <= 0.02
+
+    # Sub 1: small nonzero flat region tight around 0.002 (not [-1, 1])
+    z1_lo, z1_hi = ui_app._zoom_axes[1].get_ylim()
+    assert z1_lo == pytest.approx(0.0018)
+    assert z1_hi == pytest.approx(0.0022)
+
+    # Sub 2: zoom way in so <= 2 samples sit inside window -> interpolated
+    # entry/exit crossings keep sloped trace from collapsing to flat padding.
+    ui_app.state.set_cursor_idx(100)
+    ui_app.state.zoom = 1000.0
+    ui_app._update_zoom_axes()
+    x_min, x_max = ui_app._zoom_axes[2].get_xlim()
+    expected_y_lo = 20.0 * (x_min - 100.0)
+    expected_y_hi = 20.0 * (x_max - 100.0)
+    z2_lo, z2_hi = ui_app._zoom_axes[2].get_ylim()
+    assert z2_lo <= expected_y_lo + 1e-9
+    assert z2_hi >= expected_y_hi - 1e-9
+    assert (z2_hi - z2_lo) < (expected_y_hi - expected_y_lo) * 1.10
